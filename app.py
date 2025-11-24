@@ -5,14 +5,17 @@ import threading
 import json
 import os
 from datetime import datetime
+import time
 
 
 # =====================================================================
 #                         IPMI RUNNER (LOGIC)
 # =====================================================================
 def run_ipmi(ip, command, app_ref=None):
-    """Chạy ipmitool và stream output (có hỗ trợ STOP)."""
-
+    """Chạy ipmitool và stream output (có hỗ trợ STOP và timeout)."""
+    
+    # Lấy timeout từ cấu hình
+    timeout_sec = getattr(app_ref, 'command_timeout', 2)  # Mặc định 2 giây nếu không có cấu hình
     cmd = f"ipmitool -I lanplus -H {ip} -U admin -P admin chassis power {command}"
 
     process = subprocess.Popen(
@@ -20,24 +23,40 @@ def run_ipmi(ip, command, app_ref=None):
         shell=True,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
-        text=True
+        text=True,
+        bufsize=1,  # Line buffered
+        universal_newlines=True
     )
 
-    # ★ Gán vào app để STOP
+    # Gán process để có thể dừng nếu cần
     if app_ref is not None:
         app_ref.current_process = process
 
-    for line in process.stdout:
-        # Nếu STOP → hủy
-        if app_ref and app_ref.stop_flag:
-            break
+    # Đọc output với timeout
+    start_time = time.time()
+    output = []
+    while True:
+        # Kiểm tra timeout
+        if time.time() - start_time > timeout_sec:
+            process.terminate()  # Gửi tín hiệu dừng
+            yield f"Lỗi: Quá thời gian chờ ({timeout_sec} giây)"
+            return
 
-        yield line.strip()
+        # Đọc dòng output
+        line = process.stdout.readline()
+        if not line and process.poll() is not None:
+            break  # Kết thúc nếu process đã xong
 
-    # Kết thúc
+        if line:
+            line = line.strip()
+            if "ipmitool" in line and "is not recognized" in line:
+                continue
+            output.append(line)
+            yield line
+
+    # Trả về output nếu cần
     process.wait()
     return process.returncode
-
 
 # =====================================================================
 #                     MAIN APP (GIAO DIỆN)
@@ -47,7 +66,7 @@ class IPMIApp:
         self.root = root
 
         # DEFAULT FILE
-        self.device_file = "command_ipmi_runner.list.json"
+        self.device_file = "host.list.json"
         self.settings_file = "settings.json"
         
         # ALL UPDATE DEFAULT
@@ -66,6 +85,7 @@ class IPMIApp:
         # DEFAULT STOP
         self.current_process = None
         self.stop_flag = False
+        self.command_timeout = 2  # Default timeout in seconds
 
         # ------------------------------------
         # LOAD SETTINGS (KHÔNG ĐƯỢC GHI ĐÈ LẠI)
@@ -76,6 +96,8 @@ class IPMIApp:
                     cfg = json.load(f)
                     if "device_file" in cfg:
                         self.device_file = cfg["device_file"]
+                    if "command_timeout" in cfg:
+                        self.command_timeout = int(cfg["command_timeout"])
             except:
                 # nếu settings hỏng → dùng default
                 pass
@@ -102,8 +124,10 @@ class IPMIApp:
         self.right_menu.add_command(label="Tắt máy", command=lambda: self.menu_action("off"))
         self.right_menu.add_command(label="Khởi động lại", command=lambda: self.menu_action("reset"))
         self.right_menu.add_command(label="Trạng thái", command=lambda: self.menu_action("status"))
+        
+        # Biến lưu trữ lần click cuối cùng cho Shift+Click
+        self.last_clicked = None
 
-   
     # =====================================================================
     #                          LOAD DEVICE LIST
     # =====================================================================
@@ -267,17 +291,31 @@ class IPMIApp:
         frame = ttk.LabelFrame(parent, text="Cấu hình nguồn dữ liệu", padding=10)
         frame.pack(fill="x", padx=20, pady=20)
 
+        # File danh sách thiết bị
         ttk.Label(frame, text="File danh sách thiết bị (JSON):").pack(anchor="w")
 
         self.device_path_var = tk.StringVar()
         self.device_path_var.set(self.device_file)
 
-        entry = ttk.Entry(frame, textvariable=self.device_path_var, width=60)
-        entry.pack(side="left", padx=5, pady=10)
+        entry_frame = ttk.Frame(frame)
+        entry_frame.pack(fill="x", pady=5)
+        
+        entry = ttk.Entry(entry_frame, textvariable=self.device_path_var, width=60)
+        entry.pack(side="left", padx=5)
 
-        ttk.Button(frame, text="Browse...", command=self.pick_device_file).pack(side="left")
+        ttk.Button(entry_frame, text="Browse...", command=self.pick_device_file).pack(side="left")
+        
+        # Timeout setting
+        timeout_frame = ttk.Frame(frame)
+        timeout_frame.pack(fill="x", pady=10)
+        
+        ttk.Label(timeout_frame, text="Thời gian chờ lệnh (giây):").pack(side="left")
+        
+        self.timeout_var = tk.StringVar(value=str(self.command_timeout))
+        ttk.Entry(timeout_frame, textvariable=self.timeout_var, width=5).pack(side="left", padx=5)
 
-        ttk.Button(frame, text="Lưu cài đặt", command=self.save_settings).pack(pady=20)
+        # Save button
+        ttk.Button(frame, text="Lưu cài đặt", command=self.save_settings).pack(pady=10)
     
     def pick_device_file(self):
         from tkinter import filedialog
@@ -294,10 +332,23 @@ class IPMIApp:
         if not os.path.exists(new_path):
             messagebox.showerror("Lỗi", "File không tồn tại!")
             return
+            
+        # Cập nhật timeout nếu có thay đổi
+        try:
+            timeout = int(self.timeout_var.get())
+            if timeout < 1:
+                raise ValueError("Thời gian chờ phải lớn hơn 0")
+            self.command_timeout = timeout
+        except ValueError as e:
+            messagebox.showerror("Lỗi", f"Thời gian chờ không hợp lệ: {e}")
+            return
 
         # Ghi file settings.json
         with open("settings.json", "w", encoding="utf-8") as f:
-            json.dump({"device_file": new_path}, f, indent=4)
+            json.dump({
+                "device_file": new_path,
+                "command_timeout": self.command_timeout
+            }, f, indent=4)
 
         # Popup yêu cầu restart
         if messagebox.askyesno("Khởi động lại", 
@@ -360,14 +411,24 @@ class IPMIApp:
 
     def run_direct(self, dev, cmd):
         ip = self.devices[dev]
-        self.log(f"--- Thực hiện {cmd} cho {dev} ---")
+        # Add timestamped separator before command
+        timestamp = datetime.now().strftime("%H:%M")
+        self.log(f"\n{'='*20} {timestamp} {'='*60}")
 
         try:
             self.stop_flag = False  # reset stop flag
             for line in run_ipmi(ip, cmd, self):
                 self.log(line)
 
-            self.log("→ Hoàn thành!\n")
+            # Map command to Vietnamese action
+            cmd_names = {
+                "on": "Bật máy",
+                "off": "Tắt máy",
+                "reset": "Khởi động lại",
+                "status": "Kiểm tra trạng thái"
+            }
+            action = cmd_names.get(cmd, f"lệnh {cmd}")
+            self.log(f"→ {dev}\n")
             self.update_status_after_action(dev, ip)
 
         except Exception as e:
@@ -378,7 +439,7 @@ class IPMIApp:
     # =====================================================================
     def update_all_status(self):
         devs = list(self.devices.keys())
-        self.log(f"🔄 Bắt đầu cập nhật trạng thái {len(devs)} thiết bị (x20)…")
+        self.log(f"||| Bắt đầu cập nhật trạng thái {len(devs)} thiết bị (x20)… |||\n\n")
 
         # 1) TOÀN BỘ → ĐANG KIỂM TRA...
         for dev in devs:
@@ -435,16 +496,13 @@ class IPMIApp:
 
         threading.Thread(target=finalize, daemon=True).start()
 
-        self.log("🚀 Đã chạy toàn bộ thread.")
-
-
         # TẠO 20 THREAD
         for c in chunks:
             t = threading.Thread(target=worker, args=(c,), daemon=True)
             t.start()
             threads.append(t)
 
-        self.log("🚀 Đã chạy toàn bộ thread.")
+        self.log("||| Đã chạy toàn bộ thread |||\n\n")
 
     def update_status_after_action(self, dev, ip):
         def worker():
@@ -496,7 +554,7 @@ class IPMIApp:
         columns = ("index", "device", "ip", "status", "updated")
 
         self.device_table = ttk.Treeview(
-            frame, columns=columns, show="headings", height=22
+            frame, columns=columns, show="headings", height=10
         )
 
         # ==== COLOR TAGS ====
@@ -525,8 +583,19 @@ class IPMIApp:
         self.device_table.pack(side="left", fill="both", expand=True)
         scrollbar.pack(side="right", fill="y")
 
-        # Right-click
+        # Bind events
+        self.device_table.bind("<Button-1>", self.on_left_click)
         self.device_table.bind("<Button-3>", self.on_right_click)
+        self.device_table.bind("<Control-Button-1>", self.on_ctrl_click)
+        self.device_table.bind("<Shift-Button-1>", self.on_shift_click)
+        
+        # Tắt selection khi click ra ngoài
+        self.device_table.bind("<ButtonPress-1>", self.on_table_click)
+        self.device_table.bind("<B1-Motion>", "")
+        self.device_table.bind("<ButtonRelease-1>", self.on_table_release)
+        
+        # Vô hiệu hóa selection mặc định
+        self.device_table["selectmode"] = "extended"
 
         # load data
         self.refresh_device_table()
@@ -609,34 +678,188 @@ class IPMIApp:
             self.device_rowid[dev] = row_id
             index += 1
 
-    def on_right_click(self, event):
-        row_id = self.device_table.identify_row(event.y)
+    def get_selected_devices(self):
+        """Lấy danh sách các thiết bị được chọn."""
+        selected_items = self.device_table.selection()
+        devices = []
+        for item in selected_items:
+            values = self.device_table.item(item, 'values')
+            if values and len(values) > 1:  # Đảm bảo có ít nhất 2 cột (index, device_id, ...)
+                devices.append(str(values[1]))  # Lấy device_id từ cột thứ 2
+        return devices
 
-        if row_id:
-            self.device_table.selection_set(row_id)  # highlight dòng
-            self.selected_row = row_id
-            self.right_menu.tk_popup(event.x_root, event.y_root)
+    def on_left_click(self, event):
+        """Xử lý click chuột trái thông thường."""
+        # Xác định hàng được click
+        row_id = self.device_table.identify_row(event.y)
+        if not row_id:
+            self.device_table.selection_remove(self.device_table.selection())
+            self.last_clicked = None
+            return "break"
+        
+        # Nếu click thường (không phải Ctrl hoặc Shift)
+        if not (event.state & 0x4 or event.state & 0x1):
+            self.device_table.selection_set(row_id)
+            self.last_clicked = row_id
+            return "break"
+            
+        return "break"
+
+    def on_ctrl_click(self, event):
+        """Xử lý Ctrl+Click để chọn nhiều item."""
+        row_id = self.device_table.identify_row(event.y)
+        if not row_id:
+            return "break"
+            
+        # Chỉ thực hiện khi đang giữ phím Ctrl
+        if event.state & 0x4:  # Kiểm tra phím Ctrl
+            # Toggle selection
+            if row_id in self.device_table.selection():
+                self.device_table.selection_remove(row_id)
+                if self.last_clicked == row_id:
+                    self.last_clicked = None
+            else:
+                self.device_table.selection_add(row_id)
+                self.last_clicked = row_id
+        
+        return "break"
+
+    def on_shift_click(self, event):
+        """Xử lý Shift+Click để chọn một khoảng item."""
+        row_id = self.device_table.identify_row(event.y)
+        if not row_id:
+            return "break"
+            
+        # Chỉ thực hiện khi đang giữ phím Shift và đã có item được chọn trước đó
+        if event.state & 0x1 and self.last_clicked:  # Kiểm tra phím Shift
+            # Lấy tất cả các item
+            all_items = self.device_table.get_children()
+            if not all_items:
+                return "break"
+                
+            try:
+                start_idx = all_items.index(self.last_clicked)
+                end_idx = all_items.index(row_id)
+                
+                # Đảm bảo start_idx <= end_idx
+                if start_idx > end_idx:
+                    start_idx, end_idx = end_idx, start_idx
+                    
+                # Chọn tất cả các item trong khoảng
+                for i in range(start_idx, end_idx + 1):
+                    self.device_table.selection_add(all_items[i])
+                
+            except ValueError:
+                pass
         else:
-            self.selected_row = None
+            # Nếu không giữ Shift, xử lý như click thường
+            self.device_table.selection_set(row_id)
+            self.last_clicked = row_id
+            
+        return "break"
+        
+    def on_table_click(self, event):
+        """Xử lý khi click vào bảng."""
+        # Nếu click vào vùng trống, bỏ chọn tất cả
+        if not self.device_table.identify_region(event.x, event.y):
+            self.device_table.selection_remove(self.device_table.selection())
+            self.last_clicked = None
+        # Nếu click thường (không phải Ctrl hoặc Shift)
+        elif not (event.state & 0x4 or event.state & 0x1):
+            row_id = self.device_table.identify_row(event.y)
+            if row_id:
+                self.device_table.selection_set(row_id)
+                self.last_clicked = row_id
+            
+    def on_table_release(self, event):
+        """Xử lý khi thả chuột sau khi click vào bảng."""
+        pass
+
+    def on_right_click(self, event):
+        """Xử lý khi click chuột phải vào bảng."""
+        # Xác định hàng được click
+        row_id = self.device_table.identify_row(event.y)
+        
+        # Nếu click vào vùng trống, không làm gì cả
+        if not row_id:
+            return
+            
+        # Nếu click vào hàng chưa được chọn, chọn hàng đó
+        if row_id not in self.device_table.selection():
+            self.device_table.selection_set(row_id)
+            self.last_clicked = row_id
+        
+        # Hiển thị menu ngữ cảnh
+        try:
+            self.right_menu.tk_popup(event.x_root, event.y_root)
+        finally:
+            # Đảm bảo menu đóng khi click ra ngoài
+            self.right_menu.grab_release()
 
     def menu_action(self, cmd):
-        if not hasattr(self, "selected_row"):
+        """Xử lý hành động từ menu ngữ cảnh cho nhiều thiết bị được chọn."""
+        selected_devices = self.get_selected_devices()
+        if not selected_devices:
             return
+            
+        # Hiển thị xác nhận nếu có nhiều hơn 1 thiết bị
+        if len(selected_devices) > 1:
+            confirm = messagebox.askyesno(
+                "Xác nhận",
+                f"Bạn có chắc chắn muốn thực hiện '{cmd}' cho {len(selected_devices)} thiết bị đã chọn?"
+            )
+            if not confirm:
+                return
+        
+        # Nếu chỉ có 1 thiết bị, chạy bình thường
+        if len(selected_devices) == 1:
+            device_id = selected_devices[0]
+            threading.Thread(
+                target=self.run_direct, 
+                args=(device_id, cmd), 
+                daemon=True
+            ).start()
+        else:
+            # Nhiều thiết bị, gom lại thành 1 lần chạy
+            threading.Thread(
+                target=self.run_multiple_direct,
+                args=(selected_devices, cmd),
+                daemon=True
+            ).start()
 
-        item = self.device_table.item(self.selected_row, "values")
-        if not item:
-            return
-
-        device_id = str(item[1]).strip()
-        threading.Thread(target=self.run_direct, args=(device_id, cmd), daemon=True).start()
-
-        item = self.device_table.item(self.selected_row, "values")
-
-        if not item:
-            return
-
-        device_id = str(item[1]).strip()   # col 1 = Mã thiết bị
-
+    def run_multiple_direct(self, devices, cmd):
+        """Chạy lệnh cho nhiều thiết bị và gom kết quả."""
+        # Hiển thị thông báo bắt đầu
+        timestamp = datetime.now().strftime("%H:%M")
+        self.log(f"\n{'='*20} {timestamp} {'='*60}")
+        
+        # Chạy lệnh cho từng thiết bị
+        for device_id in devices:
+            ip = self.devices[device_id]
+            try:
+                self.stop_flag = False
+                for line in run_ipmi(ip, cmd, self):
+                    if "ipmitool" in line and "is not recognized" in line:
+                        continue  # Bỏ qua thông báo lỗi ipmitool
+                    self.log(line)
+                
+                # Cập nhật trạng thái
+                cmd_names = {
+                    "on": "Bật máy",
+                    "off": "Tắt máy",
+                    "reset": "Khởi động lại",
+                    "status": "Kiểm tra trạng thái"
+                }
+                action = cmd_names.get(cmd, f"lệnh {cmd}")
+                self.log(f"→ {device_id}")
+                self.update_status_after_action(device_id, ip)
+                
+            except Exception as e:
+                self.log(f"Lỗi {device_id}: {str(e)}")
+                self.device_status[device_id] = "LỖI"
+                self.device_updated[device_id] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                self.refresh_one_row(device_id)
+                
     def refresh_device_table(self, filter_keys=None, filter_ip=False):
         self.device_table.delete(*self.device_table.get_children())
 
@@ -677,25 +900,42 @@ class IPMIApp:
 
     def refresh_one_row(self, dev):
         """Cập nhật 1 dòng duy nhất (không reload toàn bảng)."""
-        if dev not in self.device_rowid:
-            return
+        try:
+            if dev not in self.device_rowid:
+                return
 
-        row_id = self.device_rowid[dev]
-        ip = self.devices[dev]
-        status = self.device_status.get(dev, "?")
-        updated = self.device_updated.get(dev, "")
+            row_id = self.device_rowid[dev]
+            
+            # Kiểm tra xem row_id có còn tồn tại trong bảng không
+            if not self.device_table.exists(row_id):
+                # Nếu không tồn tại, cần refresh lại toàn bộ bảng
+                self.after(100, self.refresh_device_table)
+                return
+                
+            ip = self.devices[dev]
+            status = self.device_status.get(dev, "?")
+            updated = self.device_updated.get(dev, "")
 
-        # giữ nguyên index cũ
-        old_vals = self.device_table.item(row_id, "values")
-        index = old_vals[0]
+            # Lấy index hiện tại nếu có, nếu không dùng index mới
+            try:
+                old_vals = self.device_table.item(row_id, "values")
+                index = old_vals[0] if old_vals else 1
+            except tk.TclError:
+                index = 1
 
-        tag = self.get_row_tag(status)
+            tag = self.get_row_tag(status)
 
-        self.device_table.item(row_id,
-                            values=(index, dev, ip, status, updated),
-                            tags=(tag,))
-
-        self.animate_row(row_id)
+            # Cập nhật dòng nếu vẫn tồn tại
+            if self.device_table.exists(row_id):
+                self.device_table.item(row_id,
+                                    values=(index, dev, ip, status, updated),
+                                    tags=(tag,))
+                self.animate_row(row_id)
+                
+        except Exception as e:
+            # Bỏ qua lỗi và đánh dấu thiết bị là mất kết nối
+            self.device_status[dev] = "MẤT KẾT NỐI"
+            self.device_updated[dev] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
     def animate_row(self, row_id):
         """Nhấp nháy nhẹ khi row thay đổi."""
@@ -783,18 +1023,35 @@ class IPMIApp:
     # =====================================================================
     def create_output_box(self, parent):
         frame = ttk.LabelFrame(parent, text="Thông báo", padding=5)
-        frame.pack(fill="both", pady=5)
+        frame.pack(fill="both", pady=5, expand=True)
 
-        # Output text (không cho chiếm toàn bộ chiều cao)
+        # Tạo style cho Text widget
+        style = ttk.Style()
+        style.configure("Black.TFrame", background="black")
+        
+        # Tạo frame chứa Text widget để có thể tùy chỉnh viền
+        text_frame = ttk.Frame(frame, style="Black.TFrame", padding=1)
+        text_frame.pack(fill="both", expand=True)
+
+        # Output text với nền đen chữ trắng, chiều cao 40% màn hình
+        screen_height = self.root.winfo_screenheight()
+        text_height = int(screen_height * 0.4) // 16  # Convert to number of lines (assuming ~16px per line)
+        
         self.output = tk.Text(
-            frame,
+            text_frame,
             wrap="word",
-            height=10,              # chiều cao cố định
-            bg="#f4f6f9",
-            font=("Consolas", 10),
-            state="disabled"
+            height=text_height,      # Chiều cao 40% màn hình
+            bg="black",
+            fg="white",            # Màu chữ trắng
+            insertbackground="white",  # Màu con trỏ nhập liệu
+            font=("Consolas", 10, "normal"),
+            state="disabled",
+            bd=0,                   # Bỏ viền mặc định
+            highlightthickness=0,    # Bỏ highlight khi focus
+            padx=5,                 # Thêm padding cho đẹp
+            pady=5
         )
-        self.output.pack(fill="both", expand=False)   # quan trọng
+        self.output.pack(fill="both", expand=True)
 
         # Action buttons
         btn = ttk.Frame(frame)
@@ -820,7 +1077,9 @@ class IPMIApp:
 
     def log(self, text):
         self.output.config(state="normal")
-        self.output.insert("end", text + "\n")
+        # Only add newline if the text doesn't already end with one
+        suffix = "\n" if not text.endswith("\n") else ""
+        self.output.insert("end", text + suffix)
         self.output.see("end")
         self.output.config(state="disabled")
 # =====================================================================

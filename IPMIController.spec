@@ -2,10 +2,10 @@
 
 
 a = Analysis(
-    ['command_ipmi_runner.py'],
+    ['app.py'],
     pathex=[],
     binaries=[],
-    datas=[],
+    datas=[('host.list.json', '.')],
     hiddenimports=[],
     hookspath=[],
     hooksconfig={},
@@ -19,21 +19,27 @@ pyz = PYZ(a.pure)
 exe = EXE(
     pyz,
     a.scripts,
-    a.binaries,
-    a.datas,
     [],
-    name='command_ipmi_runner',
+    exclude_binaries=True,
+    name='IPMIController',
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,
     upx=True,
-    upx_exclude=[],
-    runtime_tmpdir=None,
     console=False,
     disable_windowed_traceback=False,
     argv_emulation=False,
     target_arch=None,
     codesign_identity=None,
     entitlements_file=None,
-    icon=['a.ico'],
+    icon=['ipmi.ico'],
+)
+coll = COLLECT(
+    exe,
+    a.binaries,
+    a.datas,
+    strip=False,
+    upx=True,
+    upx_exclude=[],
+    name='IPMIController',
 )

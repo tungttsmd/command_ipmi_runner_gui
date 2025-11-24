@@ -1,3 +1,4 @@
 {
-    "device_file": "E:/_special/WAMP64/www/data/command_runner/command_ipmi_runner.list.json"
+    "device_file": "host.list.json",
+    "command_timeout": 2
 }

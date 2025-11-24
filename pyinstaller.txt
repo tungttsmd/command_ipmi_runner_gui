@@ -1,7 +1,5 @@
-pyinstaller ^
-  --onedir ^
-  --windowed ^
-  --name=IPMIController ^
-  --icon=a.ico ^
-  --add-data "command_ipmi_runner.list.json;." ^
-  command_ipmi_runner.py
+pyinstaller --onedir --windowed `
+    --name IPMIController `
+    --icon ipmi.ico `
+    --add-data 'host.list.json;.' `
+    .\app.py
